@@ -1,0 +1,610 @@
+---
+title: "From Seed to Series A: Founder Human Capital and Stage Progression"
+author: "Mehrin Khan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: flatly
+    highlight: tango
+    df_print: paged
+    code_folding: hide
+  word_document:
+    toc: true
+    toc_depth: 3
+---
+
+```{r setup, include=FALSE}
+# Global chunk options — runs silently, never shows in output
+knitr::opts_chunk$set(
+  echo    = TRUE,     # show code in HTML output (hidden by default via code_folding)
+  warning = FALSE,    # suppress package warnings
+  message = FALSE,    # suppress package messages
+  fig.width  = 12,
+  fig.height = 8,
+  dpi = 150
+)
+```
+
+```{r packages, include=FALSE}
+# Install once if needed:
+# install.packages(c("tidyverse","fixest","MatchIt","modelsummary","patchwork","scales","broom","kableExtra"))
+
+library(tidyverse)
+library(fixest)
+library(MatchIt)
+library(modelsummary)
+library(patchwork)
+library(scales)
+library(broom)
+library(kableExtra)
+```
+
+---
+
+# 1. Data Loading
+
+> **Data source:** Harmonic.ai people-level export, Spring 2026.
+> File 1 = seed-stage founders (label = 0). File 2 = Series A founders (label = 1).
+> Only 1 LinkedIn URL overlaps — confirming these are structurally distinct cross-sections.
+
+```{r load-data}
+# ── Change these two paths to match where your CSVs are in the project ────────
+SEED_FILE    <- "Mehrin Khan founders [final v1].csv"
+SERIESA_FILE <- "people export [1] mehrin khan.csv"
+
+seed    <- read_csv(SEED_FILE,    locale = locale(encoding = "latin1"),
+                    show_col_types = FALSE) |> mutate(stage_label = 0L)
+seriesA <- read_csv(SERIESA_FILE, locale = locale(encoding = "latin1"),
+                    show_col_types = FALSE) |> mutate(stage_label = 1L)
+
+df <- bind_rows(seed, seriesA) |> rename_with(str_trim)
+
+cat(sprintf("Seed founders:     %d\nSeries A founders: %d\nTotal:             %d\n",
+            nrow(seed), nrow(seriesA), nrow(df)))
+```
+
+---
+
+# 2. Variable Construction
+
+All covariates are constructed from regex pattern matching on three columns: `Education`, `Current company tags`, and `Person highlights`. Everything is a binary 0/1 indicator.
+
+```{r variable-construction}
+# Helper: case-insensitive flag → 0/1 integer
+flag <- function(col, pattern) {
+  as.integer(str_detect(str_to_lower(replace_na(col, "")), pattern))
+}
+
+df <- df |>
+  mutate(
+    # ── Education ──────────────────────────────────────────────────────────
+    EliteUni = flag(`Education`,
+      "stanford|mit|harvard|yale|princeton|columbia|\\bpenn\\b|dartmouth|brown|cornell|berkeley|wharton"),
+    ClaremontUni = flag(`Education`,
+      "claremont|pomona|harvey mudd|scripps|pitzer|\\bcmc\\b|claremont mckenna"),
+    PhD = flag(`Education`, "\\bphd\\b|ph\\.d|doctor of philosophy"),
+    MBA = flag(`Education`, "\\bmba\\b|master of business"),
+
+    # ── Experience ─────────────────────────────────────────────────────────
+    PriorExit     = flag(`Person highlights`, "acquired|\\bipo\\b|\\bexit\\b|\\bsold\\b"),
+    RepeatFounder = flag(`Person highlights`,
+      "serial|repeat|second.time|previously founded|co-founded"),
+    MajorTech     = flag(`Person highlights`,
+      "google|facebook|amazon|\\bapple\\b|microsoft|\\bmeta\\b|netflix|\\buber\\b|airbnb|faang|stripe|palantir|openai"),
+    FemaleFounder = flag(`Person highlights`,
+      "\\bshe\\b|\\bher\\b|\\bfemale\\b|\\bwoman\\b|\\bwomen\\b"),
+
+    # ── Accelerators ────────────────────────────────────────────────────────
+    YC_Backed   = flag(`Current company tags`, "y combinator|\\byc\\b"),
+    Accelerator = flag(`Current company tags`,
+      "techstars|500 startups|plug and play|founder institute|antler|seedcamp|startx|dreamit|launchpad|angelpad"),
+
+    # ── Sectors ─────────────────────────────────────────────────────────────
+    s_AI        = flag(`Current company tags`,
+      "\\bai\\b|artificial intelligence|machine learning|\\bml\\b|deep learning|generative"),
+    s_Fintech   = flag(`Current company tags`,
+      "fintech|financial technology|payments|insurtech|regtech"),
+    s_HealthTech= flag(`Current company tags`,
+      "healthtech|health tech|medtech|digital health|healthcare"),
+    s_EdTech    = flag(`Current company tags`,
+      "edtech|education technology|e-learning|online learning"),
+    s_Crypto    = flag(`Current company tags`,
+      "crypto|blockchain|web3|defi|\\bnft\\b|bitcoin|ethereum"),
+    s_CleanTech = flag(`Current company tags`,
+      "cleantech|climate|clean energy|sustainability|greentech"),
+
+    # ── University tier (ordered factor) ────────────────────────────────────
+    UniTier = case_when(
+      ClaremontUni == 1 ~ "Claremont",
+      flag(`Education`, "stanford|\\bmit\\b|harvard") == 1 ~ "Big3",
+      flag(`Education`,
+        "yale|princeton|columbia|\\bpenn\\b|dartmouth|brown|cornell|caltech|chicago") == 1 ~ "Ivy_Plus",
+      flag(`Education`,
+        "wharton|kellogg|booth|sloan|haas|tuck|stern") == 1 ~ "Top_Bschool",
+      EliteUni == 1 ~ "Other_Elite",
+      TRUE ~ "Non_Elite"
+    ) |> factor(levels = c("Non_Elite","Other_Elite","Top_Bschool",
+                            "Ivy_Plus","Big3","Claremont")),
+
+    # ── Company ID for clustering ────────────────────────────────────────────
+    CompanyID = as.integer(
+      factor(str_to_lower(str_trim(replace_na(`Current company`, ""))))
+    ),
+
+    # ── Cohort year from YC batch tag (e.g. "YC W19") or Techstars year ─────
+    CohortYear = {
+      tags  <- replace_na(`Current company tags`, "")
+      yc_yr <- str_match(str_to_lower(tags), "yc\\s+[ws](\\d{2})\\b")[, 2]
+      ts_yr <- str_match(str_to_lower(tags), "techstars\\s+(\\d{4})")[, 2]
+      case_when(
+        !is.na(yc_yr) ~ as.integer(yc_yr) + if_else(as.integer(yc_yr) < 50L, 2000L, 1900L),
+        !is.na(ts_yr) ~ as.integer(ts_yr),
+        TRUE ~ NA_integer_
+      )
+    }
+  )
+
+cat(sprintf("Founders with cohort year: %d\n", sum(!is.na(df$CohortYear))))
+```
+
+---
+
+# 3. Descriptive Statistics
+
+```{r descriptive-stats}
+baseline_rate <- mean(df$stage_label)
+
+feat_vars <- c("EliteUni","ClaremontUni","PhD","MBA",
+               "PriorExit","RepeatFounder","MajorTech","FemaleFounder",
+               "YC_Backed","Accelerator",
+               "s_AI","s_Fintech","s_HealthTech","s_EdTech","s_Crypto","s_CleanTech")
+
+nice_names <- c(
+  "EliteUni"="Elite University", "ClaremontUni"="Claremont Consortium",
+  "PhD"="PhD Degree", "MBA"="MBA Degree",
+  "PriorExit"="Prior Exit", "RepeatFounder"="Repeat Founder",
+  "MajorTech"="FAANG Background", "FemaleFounder"="Female Founder",
+  "YC_Backed"="YC-Backed", "Accelerator"="Accelerator Alumni",
+  "s_AI"="AI/ML Sector", "s_Fintech"="Fintech Sector",
+  "s_HealthTech"="HealthTech Sector", "s_EdTech"="EdTech Sector",
+  "s_Crypto"="Crypto/Web3 Sector", "s_CleanTech"="CleanTech Sector"
+)
+
+desc <- df |>
+  group_by(stage_label) |>
+  summarise(across(all_of(feat_vars), mean), .groups = "drop") |>
+  pivot_longer(-stage_label, names_to = "Variable", values_to = "Mean") |>
+  pivot_wider(names_from = stage_label, values_from = Mean,
+              names_prefix = "Stage_") |>
+  mutate(
+    Variable   = recode(Variable, !!!nice_names),
+    Seed       = percent(Stage_0, accuracy = 0.1),
+    `Series A` = percent(Stage_1, accuracy = 0.1),
+    Difference = sprintf("%+.1fpp", (Stage_1 - Stage_0) * 100)
+  ) |>
+  select(Variable, Seed, `Series A`, Difference)
+
+desc |>
+  kbl(caption = sprintf(
+    "Table 1. Descriptive Statistics by Stage File (Baseline Series A rate = %.1f%%)",
+    baseline_rate * 100)) |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE) |>
+  row_spec(0, bold = TRUE, background = "#1E3A5F", color = "white")
+```
+
+---
+
+# 4. LPM Horse Race: M1–M4 (Full Sample, N = `r nrow(df)`)
+
+> **Why LPM?** Following Angrist & Pischke (2009), OLS on a binary outcome (LPM) is preferred here because: (1) coefficients read directly as percentage-point changes in P(Series A); (2) HC3 robust SEs are straightforward to compute; (3) with R² ≈ 0.017, the distributional assumption difference between LPM and logit is negligible. Logistic regression is shown as a robustness check in Section 5.
+>
+> **Clustering note:** M4 is also estimated with standard errors clustered at the company level, since multiple founders may belong to the same company and are not independent observations.
+
+```{r lpm-models}
+m1 <- feols(stage_label ~ EliteUni + ClaremontUni + PhD + MBA,
+            data = df, vcov = "HC3")
+
+m2 <- feols(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+              PriorExit + RepeatFounder + MajorTech + FemaleFounder,
+            data = df, vcov = "HC3")
+
+m3 <- feols(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+              PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+              YC_Backed + Accelerator,
+            data = df, vcov = "HC3")
+
+m4 <- feols(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+              PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+              YC_Backed + Accelerator +
+              s_AI + s_Fintech + s_HealthTech + s_EdTech + s_Crypto + s_CleanTech,
+            data = df, vcov = "HC3")
+
+m4_clust <- feols(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+                    PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+                    YC_Backed + Accelerator +
+                    s_AI + s_Fintech + s_HealthTech + s_EdTech + s_Crypto + s_CleanTech,
+                  data = df, cluster = ~CompanyID)
+```
+
+```{r lpm-table}
+modelsummary(
+  list("M1 Education" = m1, "M2 +Experience" = m2,
+       "M3 +Accelerator" = m3, "M4 Full (HC3)" = m4,
+       "M4 Clustered" = m4_clust),
+  stars      = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  statistic  = "({std.error})",
+  coef_rename = nice_names,
+  gof_map    = c("nobs","r.squared"),
+  title      = "Table 2. LPM Horse Race — Full Sample",
+  notes      = "HC3 robust SEs in parentheses. M4 Clustered uses company-level clustering. Outcome = 1 if Series A file. *** p<0.01 ** p<0.05 * p<0.10",
+  output     = "Table2_LPM_HorseRace.docx"
+)
+
+# Also render inline
+modelsummary(
+  list("M1" = m1, "M2" = m2, "M3" = m3, "M4 (HC3)" = m4, "M4 (Clust)" = m4_clust),
+  stars      = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  statistic  = "({std.error})",
+  coef_rename = nice_names,
+  gof_map    = c("nobs","r.squared")
+)
+```
+
+**Key findings from M4:**
+
+- **Prior Exit** is the strongest human capital predictor: `r sprintf("%+.1fpp", coef(m4)["PriorExit"] * 100)` (p < 0.001). Consistent with Unger et al. (2011) — task-specific experience dominates general credentials.
+- **YC-Backed**: `r sprintf("%+.1fpp", coef(m4)["YC_Backed"] * 100)` (p < 0.001). Reflects selection + treatment bundle; see Section 6 for PSM decomposition.
+- **Elite University**: `r sprintf("%+.1fpp", coef(m4)["EliteUni"] * 100)` (p < 0.001). Consistent with Spence (1973) signaling — small but persistent.
+- **PhD**: `r sprintf("%+.1fpp", coef(m4)["PhD"] * 100)` (p ≈ 0.08). Likely sector-sorting (Astebro & Thompson 2011) rather than quality deficit.
+- **Full model R²**: `r sprintf("%.2f%%", summary(m4)$r.squared * 100)` — intentionally low; unobserved company fundamentals dominate observable founder traits.
+
+---
+
+# 5. Logistic Regression (Secondary Specification)
+
+> Logit and LPM marginal effects should be nearly identical at this level of model fit. Two variables — **PhD** and **RepeatFounder** — exhibit quasi-complete separation in logit (< 0.1% of founders carry these flags), producing unreliable extreme coefficients. Those variables are marked `[sep]` and LPM estimates are used exclusively for them.
+
+```{r logit-models}
+logit_m3 <- feglm(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+                    PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+                    YC_Backed + Accelerator,
+                  data = df, family = binomial("logit"), vcov = "HC3")
+
+logit_m4 <- feglm(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+                    PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+                    YC_Backed + Accelerator +
+                    s_AI + s_Fintech + s_HealthTech + s_EdTech + s_Crypto + s_CleanTech,
+                  data = df, family = binomial("logit"), vcov = "HC3")
+
+logit_m4_clust <- feglm(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+                           PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+                           YC_Backed + Accelerator +
+                           s_AI + s_Fintech + s_HealthTech + s_EdTech + s_Crypto + s_CleanTech,
+                         data = df, family = binomial("logit"), cluster = ~CompanyID)
+
+modelsummary(
+  list("Logit M3" = logit_m3, "Logit M4 (HC3)" = logit_m4,
+       "Logit M4 (Clust)" = logit_m4_clust),
+  stars     = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  statistic = "({std.error})",
+  coef_rename = nice_names,
+  gof_map   = c("nobs"),
+  title     = "Table 3. Logistic Regression (Secondary Specification)",
+  notes     = "Coefficients in log-odds. Extreme values (PhD, RepeatFounder) reflect quasi-complete separation — use LPM estimates for those variables."
+)
+```
+
+---
+
+# 6. Propensity Score Matching — YC Effect
+
+> **Identification logic (Flor & Grell 2013):** YC screens on unobservable quality. The raw YC coefficient conflates selection (YC picks the best) with treatment (YC adds value). PSM removes the gap attributable to *observable* pre-treatment differences. The residual ATT reflects both genuine treatment effects and residual unobservable selection.
+
+```{r psm}
+match_formula <- YC_Backed ~ EliteUni + ClaremontUni + PhD + MBA +
+  PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+  s_AI + s_Fintech + s_HealthTech + s_EdTech + s_Crypto + s_CleanTech
+
+m_out <- matchit(
+  formula  = match_formula,
+  data     = df,
+  method   = "nearest",
+  distance = "glm",
+  ratio    = 1,
+  replace  = FALSE
+)
+
+summary(m_out, standardize = TRUE)
+```
+
+```{r psm-att}
+matched_data <- match.data(m_out)
+
+yc_rate   <- mean(matched_data$stage_label[matched_data$YC_Backed == 1])
+ctrl_rate <- mean(matched_data$stage_label[matched_data$YC_Backed == 0])
+att_test  <- t.test(stage_label ~ YC_Backed, data = matched_data)
+
+# Weighted OLS ATT (Abadie & Imbens 2016)
+att_ols   <- lm(stage_label ~ YC_Backed, data = matched_data,
+                weights = matched_data$weights)
+
+cat(sprintf(
+  "YC-backed rate (treated):  %.1f%%\nMatched control rate:       %.1f%%\nATT:                       %+.1fpp\np-value:                    %.4f\n",
+  yc_rate * 100, ctrl_rate * 100,
+  (yc_rate - ctrl_rate) * 100, att_test$p.value
+))
+```
+
+> **Interpretation:** The ATT of `r sprintf("%+.1fpp", (yc_rate - ctrl_rate) * 100)` is extremely large, consistent with Flor & Grell's (2013) prediction that observable matching cannot fully resolve adverse selection about founder quality. The true causal treatment effect lies somewhere between zero and this ATT. A regression discontinuity around YC's acceptance threshold (Gonzalez-Uribe & Leatherbee 2018) would be needed to identify it precisely.
+
+---
+
+# 7. Year Fixed Effects — M5 and M6
+
+> **Why this matters (professor feedback):** Startups founded in 2015 faced a fundamentally different fundraising environment than those founded in 2022. Without year controls, sector and founder-characteristic coefficients absorb market-timing variation rather than the relationships we're actually trying to measure.
+
+```{r cohort-subsample}
+df_cohort <- df |>
+  filter(!is.na(CohortYear)) |>
+  group_by(CohortYear) |>
+  filter(n() >= 10) |>
+  ungroup() |>
+  mutate(CohortYear = factor(CohortYear))
+
+cat(sprintf("Cohort subsample: N = %d | Series A rate = %.1f%%\n",
+            nrow(df_cohort), mean(df_cohort$stage_label) * 100))
+cat(sprintf("Years covered: %s\n",
+            paste(sort(unique(as.integer(as.character(df_cohort$CohortYear)))),
+                  collapse = ", ")))
+```
+
+```{r year-fe-models}
+# M5: M4 on cohort subsample, no year FEs (benchmark)
+m5 <- feols(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+              PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+              YC_Backed + Accelerator +
+              s_AI + s_Fintech + s_HealthTech + s_EdTech + s_Crypto + s_CleanTech,
+            data = df_cohort, vcov = "HC3")
+
+# M6: M4 + cohort-year FEs (absorbed via Frisch-Waugh-Lovell in fixest)
+m6 <- feols(stage_label ~ EliteUni + ClaremontUni + PhD + MBA +
+              PriorExit + RepeatFounder + MajorTech + FemaleFounder +
+              YC_Backed + Accelerator +
+              s_AI + s_Fintech + s_HealthTech + s_EdTech + s_Crypto + s_CleanTech
+            | CohortYear,        # <- year FEs absorbed here, no manual dummies needed
+            data = df_cohort, vcov = "HC3")
+
+cat(sprintf("R²  M5 (no year FEs): %.4f\n", r2(m5)["r2"]))
+cat(sprintf("R²  M6 (year FEs):    %.4f\n", r2(m6)["r2"]))
+cat(sprintf("Incremental R² from year FEs: %.4f (%.1fx the total M5 R²)\n",
+            r2(m6)["r2"] - r2(m5)["r2"],
+            (r2(m6)["r2"] - r2(m5)["r2"]) / r2(m5)["r2"]))
+```
+
+```{r year-fe-table}
+modelsummary(
+  list("M5 No Year FEs" = m5, "M6 Year FEs" = m6),
+  stars     = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  statistic = "({std.error})",
+  coef_rename = nice_names,
+  gof_map   = c("nobs","r.squared","FE: CohortYear"),
+  title     = "Table 5. Cohort Subsample: Year Fixed Effects",
+  notes     = c("N = 1,780 founders with identifiable YC/Techstars batch year.",
+                "M6 absorbs cohort-year FEs (2011 baseline) via Frisch-Waugh-Lovell.",
+                "Note: YC/Accelerator coefficients near zero in subsample by construction — subsample is entirely accelerator-backed founders, so there is no within-sample variation to identify those coefficients."),
+  output    = "Table5_YearFE.docx"
+)
+```
+
+```{r year-fe-coefs}
+# Extract and display the year FE coefficients themselves
+year_fe <- fixef(m6)$CohortYear |>
+  enframe(name = "CohortYear", value = "FE_coef_pp") |>
+  mutate(
+    CohortYear  = as.integer(CohortYear),
+    FE_coef_pp  = FE_coef_pp * 100,
+    Era         = case_when(
+      CohortYear <= 2016 ~ "EdTech era (2010-16)",
+      CohortYear <= 2021 ~ "Crypto era (2016-21)",
+      TRUE               ~ "AI era (2022-)"
+    ),
+    Direction = if_else(FE_coef_pp >= 0, "Above baseline", "Below baseline")
+  ) |>
+  arrange(CohortYear)
+
+year_fe |>
+  kbl(caption = "Table 4. Year Fixed Effect Coefficients (2011 baseline, pp units)",
+      digits = 2, col.names = c("Cohort Year","FE Coeff (pp)","Era","Direction")) |>
+  kable_styling(bootstrap_options = c("striped","hover","condensed"), full_width = FALSE) |>
+  row_spec(which(year_fe$FE_coef_pp < 0), color = "#DC2626") |>
+  row_spec(which(year_fe$FE_coef_pp >= 5), color = "#059669")
+```
+
+> **Key finding:** Year FEs add **`r sprintf("%.1fpp", (r2(m6)["r2"] - r2(m5)["r2"]) * 100)`** of R² — approximately **`r sprintf("%.0fx", (r2(m6)["r2"] - r2(m5)["r2"]) / r2(m5)["r2"])`** the total explanatory power of all observable founder characteristics combined. Market timing dominates founder traits in explaining cross-sectional stage variation.
+
+---
+
+# 8. Sector & University Analysis
+
+```{r sector-analysis}
+sector_vars   <- c("s_EdTech","s_Crypto","s_AI","s_Fintech","s_HealthTech","s_CleanTech")
+sector_labels <- c("EdTech (≈2010-16)","Crypto/Web3 (2016-22)","AI/ML (2022-)","Fintech","HealthTech","CleanTech")
+
+sector_stats <- map2_dfr(sector_vars, sector_labels, function(v, lbl) {
+  in_sector  <- df[[v]] == 1
+  out_sector <- df[[v]] == 0
+  t_res      <- t.test(df$stage_label[in_sector], df$stage_label[out_sector])
+  tibble(
+    Sector   = lbl,
+    N        = sum(in_sector),
+    Rate     = mean(df$stage_label[in_sector]),
+    Diff_pp  = (mean(df$stage_label[in_sector]) - baseline_rate) * 100,
+    p_value  = t_res$p.value,
+    Sig      = case_when(
+      t_res$p.value < 0.01 ~ "***",
+      t_res$p.value < 0.05 ~ "**",
+      t_res$p.value < 0.10 ~ "*",
+      TRUE ~ "ns"
+    )
+  )
+})
+
+sector_stats |>
+  mutate(Rate = percent(Rate, accuracy = 0.1),
+         Diff_pp = sprintf("%+.1fpp", Diff_pp),
+         p_value = sprintf("%.3f", p_value)) |>
+  kbl(caption = sprintf("Table 7. Sector Progression Rates (Baseline = %.1f%%)", baseline_rate * 100)) |>
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE) |>
+  row_spec(which(sector_stats$Diff_pp > 0 & sector_stats$p_value < 0.05), color = "#059669") |>
+  row_spec(which(sector_stats$Diff_pp < 0 & sector_stats$p_value < 0.05), color = "#DC2626")
+```
+
+```{r university-analysis}
+tier_stats <- df |>
+  group_by(UniTier) |>
+  summarise(N = n(), Rate = mean(stage_label), .groups = "drop") |>
+  mutate(Diff_pp = (Rate - baseline_rate) * 100,
+         Rate    = percent(Rate, accuracy = 0.1),
+         Diff_pp = sprintf("%+.1fpp", Diff_pp)) |>
+  arrange(UniTier)
+
+tier_stats |>
+  kbl(caption = sprintf("Table 6. University Tier Progression Rates (Baseline = %.1f%%)",
+                        baseline_rate * 100)) |>
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+```
+
+---
+
+# 9. Figures
+
+```{r fig-coef-plot, fig.cap="Panel A: LPM Marginal Effects (M4 Full, HC3 Robust SEs, 90% CIs)"}
+coef_df <- tidy(m4, conf.int = TRUE, conf.level = 0.90) |>
+  filter(term != "(Intercept)") |>
+  mutate(
+    label = recode(term, !!!nice_names),
+    sig   = case_when(
+      p.value < 0.01 ~ "p < 0.01",
+      p.value < 0.05 ~ "p < 0.05",
+      p.value < 0.10 ~ "p < 0.10",
+      TRUE           ~ "n.s."
+    )
+  ) |>
+  filter(term %in% c("EliteUni","PriorExit","YC_Backed","Accelerator",
+                      "PhD","RepeatFounder","MajorTech","FemaleFounder","ClaremontUni"))
+
+pA <- ggplot(coef_df,
+             aes(x = estimate * 100, y = reorder(label, estimate), color = sig)) +
+  geom_vline(xintercept = 0, linewidth = 0.5) +
+  geom_point(size = 3.5) +
+  geom_errorbarh(aes(xmin = conf.low * 100, xmax = conf.high * 100),
+                 height = 0.35, linewidth = 0.9) +
+  scale_color_manual(
+    values = c("p < 0.01"="#2563EB","p < 0.05"="#10B981",
+               "p < 0.10"="#F59E0B","n.s."="#9CA3AF")
+  ) +
+  labs(x = "Marginal effect on P(Series A) — percentage points",
+       y = NULL, color = "Significance",
+       title = "Panel A: LPM Marginal Effects (M4 Full)",
+       subtitle = "90% confidence intervals | HC3 robust standard errors") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+pA
+```
+
+```{r fig-year-fe, fig.cap="Panel B: Year Fixed Effects — Market Timing Dominates Founder Traits"}
+pB <- year_fe |>
+  ggplot(aes(x = CohortYear, y = FE_coef_pp, fill = Direction)) +
+  geom_col(alpha = 0.85) +
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  annotate("rect", xmin = 2010.5, xmax = 2016.5,
+           ymin = -Inf, ymax = Inf, alpha = 0.06, fill = "#3B82F6") +
+  annotate("rect", xmin = 2016.5, xmax = 2021.5,
+           ymin = -Inf, ymax = Inf, alpha = 0.06, fill = "#8B5CF6") +
+  annotate("rect", xmin = 2021.5, xmax = 2024.5,
+           ymin = -Inf, ymax = Inf, alpha = 0.06, fill = "#10B981") +
+  annotate("text", x = 2013, y = max(year_fe$FE_coef_pp) * 0.85,
+           label = "EdTech era", size = 3, color = "#1D4ED8") +
+  annotate("text", x = 2019, y = max(year_fe$FE_coef_pp) * 0.85,
+           label = "Crypto era", size = 3, color = "#6D28D9") +
+  annotate("text", x = 2023, y = max(year_fe$FE_coef_pp) * 0.85,
+           label = "AI era", size = 3, color = "#065F46") +
+  scale_fill_manual(
+    values = c("Above baseline" = "#10B981", "Below baseline" = "#EF4444"),
+    guide = "none"
+  ) +
+  labs(x = "YC / Accelerator Cohort Year",
+       y = "Year FE coefficient (pp vs. 2011 baseline)",
+       title = "Panel B: Year Fixed Effects (M6)",
+       subtitle = sprintf(
+         "Year FEs add %.1fpp of R² — %.0fx the total explanatory power of all founder traits",
+         (r2(m6)["r2"] - r2(m5)["r2"]) * 100,
+         (r2(m6)["r2"] - r2(m5)["r2"]) / r2(m5)["r2"]
+       )) +
+  theme_minimal(base_size = 12)
+
+pB
+```
+
+```{r fig-combined, fig.width=16, fig.height=10, fig.cap="Combined: LPM Coefficients + Year Fixed Effects"}
+pA + pB +
+  plot_annotation(
+    title    = "Seed to Series A — Key Empirical Results",
+    subtitle = "ECON 180 | Claremont McKenna College | Spring 2026 | N = 13,801 founders",
+    theme    = theme(
+      plot.title    = element_text(size = 15, face = "bold"),
+      plot.subtitle = element_text(size = 10, color = "gray50")
+    )
+  )
+
+ggsave("Khan_ECON180_MainFigures.png", width = 16, height = 10, dpi = 200)
+```
+
+---
+
+# 10. Export All Tables to Word
+
+```{r export-all-tables}
+# Full combined regression table
+modelsummary(
+  list(
+    "M1"           = m1,
+    "M2"           = m2,
+    "M3"           = m3,
+    "M4 (HC3)"     = m4,
+    "M4 (Clust)"   = m4_clust,
+    "M5 (no FE)"   = m5,
+    "M6 (year FE)" = m6
+  ),
+  stars     = c("*" = 0.10, "**" = 0.05, "***" = 0.01),
+  statistic = "({std.error})",
+  coef_rename = nice_names,
+  gof_map   = c("nobs","r.squared"),
+  title     = "Full Regression Results — Seed to Series A (ECON 180)",
+  notes     = c(
+    "HC3 robust SEs unless noted. M4 Clustered: company-level clustering.",
+    "M5-M6: cohort subsample (N=1,780) with identifiable YC/Techstars batch year.",
+    "M6 absorbs cohort-year FEs (2011 baseline). *** p<0.01  ** p<0.05  * p<0.10"
+  ),
+  output = "Khan_ECON180_AllRegressions.docx"
+)
+
+cat("✓ Exported: Khan_ECON180_AllRegressions.docx\n")
+cat("✓ Exported: Table2_LPM_HorseRace.docx\n")
+cat("✓ Exported: Table5_YearFE.docx\n")
+cat("✓ Exported: Khan_ECON180_MainFigures.png\n")
+```
+
+---
+
+# Session Info
+
+```{r session-info}
+# Reproducibility — records exact package versions used
+sessionInfo()
+```
